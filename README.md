@@ -12,9 +12,19 @@ For background on this project see [llm cmd undo last git commit—a new plugin 
 ## Installation
 
 Install this plugin in the same environment as [LLM](https://llm.datasette.io/).
+
+From PyPI:
 ```bash
 llm install llm-cmd
 ```
+
+From a local checkout of this modified version:
+```bash
+llm install -e /path/to/llm-cmd
+```
+
+If your `llm` was installed with Homebrew, this local-path install is the recommended way to load the plugin into LLM's plugin environment.
+
 ## Usage
 
 This command could be **very dangerous**. Do not use this unless you are confident you understand what it does and are sure you could spot if it is likely to do something dangerous.
@@ -29,6 +39,15 @@ It will use your [default model](https://llm.datasette.io/en/stable/setup.html#s
 This will then be displayed in your terminal ready for you to edit it, or hit `<enter>` to execute the prompt.
 
 If the command doesnt't look right, hit `Ctrl+C` to cancel.
+
+To fix a command that just failed, use `llm fix` and pass it the failed command plus its output:
+
+```bash
+llm fix --command "git sttus" --output "git: 'sttus' is not a git command"
+llm fix --command "git reset --soft HEAD~2" --hint "撤回"
+```
+
+This makes it possible to build a shell `fuck` function that captures the last failed command and its stderr/stdout, then asks `llm-cmd` for a corrected command. Additional user guidance can be passed with `--hint`.
 
 ## The system prompt
 

@@ -65,6 +65,106 @@ llm cmd continue --command "scp file server:/tmp/" --exit-code 0 --hint "改成 
 
 This makes it possible to build a shell `fuck` function that captures the previous command context and asks `llm-cmd` for the next command to run.
 
+## Claude Code and Codex
+
+Both Claude Code and Codex typically run shell commands in non-interactive shells. In this checkout, `llm cmd` and `llm cmd continue` detect that mode, skip the editable prompt, and execute the generated command directly.
+
+Claude Code examples:
+
+```bash
+! llm cmd "check last 3 commits"
+! llm cmd continue --command "git sttus" --exit-code 1 --output "git: 'sttus' is not a git command"
+```
+
+Codex examples:
+
+```bash
+! llm cmd "open current folder"
+! llm cmd continue --command "git reset --soft HEAD~2" --exit-code 0 --hint "撤回"
+```
+
+If you want natural-language fallback for unknown commands in zsh, move the handler into a file sourced by both `~/.zshrc` and `~/.zshenv` so interactive and non-interactive shells can both see it:
+
+```zsh
+# ~/.zsh_command_not_found.zsh
+command_not_found_handler() {
+  if command -v llm >/dev/null 2>&1; then
+    llm cmd "$@"
+    return $?
+  fi
+
+  print -u2 -- "zsh: command not found: $1"
+  return 127
+}
+```
+
+```zsh
+# ~/.zshrc
+[ -f "$HOME/.zsh_command_not_found.zsh" ] && source "$HOME/.zsh_command_not_found.zsh"
+```
+
+```zsh
+# ~/.zshenv
+[ -f "$HOME/.zsh_command_not_found.zsh" ] && . "$HOME/.zsh_command_not_found.zsh"
+```
+
+A matching `fuck` function can forward the previous command, exit status, and captured output into `llm cmd continue`:
+
+```zsh
+export LLM_CMD_LAST_OUTPUT_FILE="${TMPDIR:-/tmp}/llm-cmd-last-output.txt"
+
+_llm_cmd_capture_last_command() {
+  _llm_cmd_previous_command="${_llm_cmd_current_command:-}"
+  _llm_cmd_current_command="$1"
+}
+
+_llm_cmd_capture_last_status() {
+  _llm_cmd_last_exit_code="$?"
+}
+
+if [[ -o interactive ]]; then
+  autoload -Uz add-zsh-hook
+  add-zsh-hook preexec _llm_cmd_capture_last_command
+  add-zsh-hook precmd _llm_cmd_capture_last_status
+fi
+
+fuck() {
+  emulate -L zsh
+  setopt pipefail no_aliases
+
+  local cmd exit_code output tmp_output first_word hint
+  cmd="${_llm_cmd_previous_command:-$(fc -ln -2 | head -n 1 | sed 's/^[[:space:]]*//')}"
+  exit_code="${_llm_cmd_last_exit_code:-0}"
+  tmp_output="$LLM_CMD_LAST_OUTPUT_FILE"
+  first_word="${cmd%%[[:space:]]*}"
+  hint="$*"
+
+  if [[ -z "$cmd" ]]; then
+    print -u2 -- "No previous command found"
+    return 1
+  fi
+
+  if [[ "$cmd" == "fuck" ]]; then
+    print -u2 -- "No command available before fuck"
+    return 1
+  fi
+
+  if ! whence -w -- "$first_word" >/dev/null 2>&1; then
+    output="zsh: command not found: $first_word"
+  elif [[ "$exit_code" -eq 0 ]]; then
+    output="Command succeeded with no captured output."
+  else
+    output=$(eval "$cmd" 2>&1 >/dev/null)
+  fi
+
+  {
+    print -r -- "$output"
+  } >| "$tmp_output"
+
+  llm cmd continue --command "$cmd" --exit-code "$exit_code" --output-file "$tmp_output" --hint "$hint"
+}
+```
+
 ## The system prompt
 
 This is the prompt used by this tool:

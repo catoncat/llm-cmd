@@ -2,6 +2,8 @@ import click
 import llm
 import os
 import platform
+import re
+import shlex
 import subprocess
 import sys
 from llm.utils import extract_fenced_code_block
@@ -14,6 +16,29 @@ CMD_CONTEXT_SETTINGS = {
     "ignore_unknown_options": True,
     "allow_extra_args": True,
     "allow_interspersed_args": False,
+}
+
+SHELL_STATE_COMMANDS = {
+    ".",
+    "alias",
+    "cd",
+    "declare",
+    "dirs",
+    "export",
+    "hash",
+    "popd",
+    "pushd",
+    "readonly",
+    "rehash",
+    "set",
+    "setopt",
+    "source",
+    "typeset",
+    "ulimit",
+    "umask",
+    "unalias",
+    "unset",
+    "unsetopt",
 }
 
 SYSTEM_PROMPT = """
@@ -198,6 +223,48 @@ def write_state_file(env_var, content):
         fp.write(content)
 
 
+def leading_command_name(command):
+    stripped = command.strip()
+    if not stripped:
+        return None
+    if re.match(r"^\.\s", stripped):
+        return "."
+    try:
+        tokens = shlex.split(stripped, posix=True)
+    except ValueError:
+        return None
+    assignment_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+    while tokens and assignment_re.match(tokens[0]):
+        tokens.pop(0)
+    if not tokens:
+        return None
+    return tokens[0]
+
+
+def should_eval_in_parent_shell(command):
+    command_name = leading_command_name(command)
+    return command_name in SHELL_STATE_COMMANDS
+
+
+def handoff_to_parent_shell(command):
+    eval_file = os.environ.get("LLM_CMD_EVAL_FILE")
+    if eval_file:
+        with open(eval_file, "w", encoding="utf-8") as fp:
+            fp.write(command)
+        return 0
+    print(
+        "This command changes shell state and must be evaluated by your shell "
+        "integration to take effect:",
+        file=sys.stderr,
+    )
+    print(command, file=sys.stderr)
+    print(
+        "Install the llm shell wrapper from README.md or reload ~/.zshenv.",
+        file=sys.stderr,
+    )
+    return 1
+
+
 def run_continue(command, exit_code, output, output_file, hint, model, system, key, model_options):
     model_obj = get_model(model, key)
     result = model_obj.prompt(
@@ -290,6 +357,8 @@ def interactive_exec(command):
                 edited_command = session.prompt("> ", default=command, multiline=True)
             else:
                 edited_command = session.prompt("> ", default=command)
+    if should_eval_in_parent_shell(edited_command):
+        return handoff_to_parent_shell(edited_command)
     run_kwargs = {
         "shell": True,
         "stdout": subprocess.PIPE,

@@ -56,6 +56,8 @@ llm cmd continue --command "git sttus" --exit-code 1 --output "git: 'sttus' is n
 llm cmd continue -m gpt-5.4 -o reasoning_effort medium --command "git reset --soft HEAD~2" --exit-code 0 --hint "撤回"
 ```
 
+For shell-state commands such as `cd`, `export`, or `source`, install the shell wrapper below so `llm cmd` can hand those commands back to your current shell instead of a subprocess.
+
 To choose the next command after a previous command, use `llm cmd continue`:
 
 ```bash
@@ -121,7 +123,43 @@ Codex examples:
 ! llm cmd continue --command "git reset --soft HEAD~2" --exit-code 0 --hint "撤回"
 ```
 
-If you want natural-language fallback for unknown commands in zsh, move the handler into a file sourced by both `~/.zshrc` and `~/.zshenv` so interactive and non-interactive shells can both see it:
+If you want `llm cmd "go to Desktop"` to make `cd ~/Desktop` take effect in the current shell, add this `llm()` wrapper to a file sourced by both `~/.zshrc` and `~/.zshenv`:
+
+```zsh
+llm() {
+  emulate -L zsh
+  setopt pipefail no_aliases
+
+  if [[ "$1" != "cmd" ]]; then
+    command llm "$@"
+    return $?
+  fi
+
+  local eval_file rc eval_command
+  eval_file="$(mktemp "${TMPDIR:-/tmp}/llm-cmd-eval.XXXXXX")" || return 1
+
+  LLM_CMD_EVAL_FILE="$eval_file" command llm "$@"
+  rc=$?
+
+  if [[ -s "$eval_file" ]]; then
+    eval_command="$(cat "$eval_file")"
+    rm -f "$eval_file"
+
+    eval "$eval_command"
+    rc=$?
+
+    print -rn -- "$eval_command" >| "$LLM_CMD_LAST_COMMAND_FILE"
+    print -rn -- "$rc" >| "$LLM_CMD_LAST_EXIT_CODE_FILE"
+    : >| "$LLM_CMD_LAST_OUTPUT_FILE"
+  else
+    rm -f "$eval_file"
+  fi
+
+  return $rc
+}
+```
+
+If you also want natural-language fallback for unknown commands in zsh, move the handler into that same shared file so interactive and non-interactive shells can both see it:
 
 ```zsh
 # ~/.zsh_command_not_found.zsh
@@ -162,6 +200,10 @@ _llm_cmd_capture_last_status() {
   _llm_cmd_last_exit_code="$?"
 }
 
+_llm_cmd_use_recorded_state() {
+  [[ "${_llm_cmd_previous_command:-}" == fuck* || "${_llm_cmd_previous_command:-}" == llm\ cmd* ]]
+}
+
 if [[ -o interactive ]]; then
   autoload -Uz add-zsh-hook
   add-zsh-hook preexec _llm_cmd_capture_last_command
@@ -176,7 +218,7 @@ fuck() {
   tmp_output="$LLM_CMD_LAST_OUTPUT_FILE"
   tmp_command="$LLM_CMD_LAST_COMMAND_FILE"
   tmp_exit_code="$LLM_CMD_LAST_EXIT_CODE_FILE"
-  if [[ "${_llm_cmd_previous_command:-}" == fuck* ]]; then
+  if _llm_cmd_use_recorded_state; then
     cmd="$(cat "$tmp_command" 2>/dev/null)"
     exit_code="$(cat "$tmp_exit_code" 2>/dev/null)"
     output="$(cat "$tmp_output" 2>/dev/null)"
@@ -197,7 +239,7 @@ fuck() {
     return 1
   fi
 
-  if [[ "${_llm_cmd_previous_command:-}" != fuck* ]]; then
+  if ! _llm_cmd_use_recorded_state; then
     if ! whence -w -- "$first_word" >/dev/null 2>&1; then
       output="zsh: command not found: $first_word"
     elif [[ "$exit_code" -eq 0 ]]; then

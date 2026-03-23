@@ -7,7 +7,14 @@
 
 Use LLM to generate and execute commands in your shell
 
-For background on this project see [llm cmd undo last git commit—a new plugin for LLM](https://simonwillison.net/2024/Mar/26/llm-cmd/)
+This checkout includes local enhancements on top of the upstream project:
+
+- `llm cmd continue` chooses the next command after a previous command
+- the continue prompt handles failed-command repair, undo, mitigation, retry, and follow-up in one pass
+- non-interactive shells can use `llm cmd` and `llm cmd continue` without the editable prompt
+- a zsh `fuck` function can forward the previous command context to `llm cmd continue`
+
+For background on the original project see [llm cmd undo last git commit—a new plugin for LLM](https://simonwillison.net/2024/Mar/26/llm-cmd/)
 
 ## Installation
 
@@ -40,14 +47,23 @@ This will then be displayed in your terminal ready for you to edit it, or hit `<
 
 If the command doesnt't look right, hit `Ctrl+C` to cancel.
 
-To fix a command that just failed, use `llm fix` and pass it the failed command plus its output:
+In non-interactive shells such as Codex or Claude Code shell execution, `llm cmd` skips the editable prompt and executes the generated command directly. This makes patterns like these work in agent shells:
 
 ```bash
-llm fix --command "git sttus" --output "git: 'sttus' is not a git command"
-llm fix --command "git reset --soft HEAD~2" --hint "撤回"
+llm cmd "check last 3 commits"
+llm cmd continue --command "git sttus" --exit-code 1 --output "git: 'sttus' is not a git command"
+llm cmd continue --command "git reset --soft HEAD~2" --exit-code 0 --hint "撤回"
 ```
 
-This makes it possible to build a shell `fuck` function that captures the last failed command and its stderr/stdout, then asks `llm-cmd` for a corrected command. Additional user guidance can be passed with `--hint`.
+To choose the next command after a previous command, use `llm cmd continue`:
+
+```bash
+llm cmd continue --command "git sttus" --exit-code 1 --output "git: 'sttus' is not a git command"
+llm cmd continue --command "git reset --soft HEAD~2" --exit-code 0 --hint "撤回"
+llm cmd continue --command "scp file server:/tmp/" --exit-code 0 --hint "改成 rsync"
+```
+
+This makes it possible to build a shell `fuck` function that captures the previous command context and asks `llm-cmd` for the next command to run.
 
 ## The system prompt
 

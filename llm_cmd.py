@@ -20,13 +20,25 @@ For example, if the user asks: undo last git commit
 You return only: git reset --soft HEAD~1
 """.strip()
 
-FIX_SYSTEM_PROMPT = """
-You fix shell commands that just failed.
-Return only the corrected command to be executed as a raw string, no string
-delimiters, no explanation, no markdown, no fenced code blocks.
-Use the failed command, exit status, operating system, shell, and captured
-command output to infer the most likely fix.
-Prefer the smallest correction that addresses the failure.
+CONTINUE_SYSTEM_PROMPT = """
+You help the user choose the next shell command after a previous command has
+already been attempted.
+Return only the next command to be executed as a raw string, with no string
+delimiters, no explanation, no markdown, and no fenced code blocks.
+Use the previous command, exit status, operating system, shell, captured
+command output, and any additional user instruction to infer the most useful
+next command.
+Your job is to continue the user's intent, not to mechanically transform the
+previous command.
+Choose the behavior that best fits the situation:
+- if the previous command failed, propose a likely correction
+- if the previous command succeeded but the user wants a different outcome,
+  propose an undo, mitigation, or follow-up command
+- if the previous command cannot be safely reversed, prefer the safest useful
+  mitigation rather than inventing a fragile rollback
+- if the user is clearly asking to retry or continue, return the best next step
+Do not repeat the previous command unless the context strongly indicates that
+re-running it is the best next step.
 Preserve the user's original intent.
 Match the current operating system and shell conventions. Prefer commands that
 work on the user's platform and avoid commands from other operating systems.
@@ -54,10 +66,12 @@ def contextual_system_prompt(system_prompt):
     )
 
 
-def build_fix_prompt(command, output, exit_code, hint=None):
+def build_continue_prompt(command, output, exit_code, hint=None):
     prompt = (
-        "The following shell command failed. Return a corrected command only.\n\n"
-        f"Failed command:\n{command}\n\n"
+        "The following shell command has already been attempted. Return only the next command to run.\n\n"
+        f"Current working directory:\n{os.getcwd()}\n\n"
+        f"Git context:\n{get_git_context()}\n\n"
+        f"Previous command:\n{command}\n\n"
         f"Exit status: {exit_code}\n\n"
         f"Captured output:\n{output}"
     )
@@ -66,15 +80,79 @@ def build_fix_prompt(command, output, exit_code, hint=None):
     return prompt
 
 
+def command_common_options(function):
+    function = click.option("-m", "--model", default=None, help="Specify the model to use")(function)
+    function = click.option("-s", "--system", help="Custom system prompt")(function)
+    function = click.option("--key", help="API key to use")(function)
+    return function
+
+
+def previous_command_options(function):
+    function = click.option(
+        "--output-file",
+        type=click.Path(exists=True, dir_okay=False, readable=True),
+        help="Path to a file containing captured stdout/stderr",
+    )(function)
+    function = click.option("--output", default=None, help="Captured stdout/stderr from the command")(function)
+    function = click.option("--exit-code", type=int, help="Exit status from the command")(function)
+    function = click.option("--command", required=True, help="The command to analyze")(function)
+    return function
+
+
+def resolve_output(output, output_file):
+    if output_file:
+        with open(output_file) as fp:
+            output = fp.read()
+    if output is None and not sys.stdin.isatty():
+        output = sys.stdin.read()
+    return output or ""
+
+
+def run_git_command(args):
+    try:
+        completed = subprocess.run(
+            ["git", *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return completed.stdout.strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+
+
+def get_git_context():
+    root = run_git_command(["rev-parse", "--show-toplevel"])
+    if not root:
+        return "Not in a git repository."
+
+    branch = run_git_command(["rev-parse", "--abbrev-ref", "HEAD"]) or "unknown"
+    status = run_git_command(["status", "--short"])
+    if status:
+        status_lines = status.splitlines()
+        preview = "\n".join(status_lines[:20])
+        if len(status_lines) > 20:
+            preview = f"{preview}\n..."
+    else:
+        preview = "clean working tree"
+
+    return (
+        f"Git repository root: {root}\n"
+        f"Current branch: {branch}\n"
+        f"Git status:\n{preview}"
+    )
+
+
 @llm.hookimpl
 def register_commands(cli):
-    @cli.command()
+    @cli.group(invoke_without_command=True)
     @click.argument("args", nargs=-1)
-    @click.option("-m", "--model", default=None, help="Specify the model to use")
-    @click.option("-s", "--system", help="Custom system prompt")
-    @click.option("--key", help="API key to use")
-    def cmd(args, model, system, key):
+    @command_common_options
+    @click.pass_context
+    def cmd(ctx, args, model, system, key):
         """Generate and execute commands in your shell"""
+        if ctx.invoked_subcommand is not None:
+            return
         prompt = " ".join(args)
         model_obj = get_model(model, key)
         result = model_obj.prompt(
@@ -83,31 +161,21 @@ def register_commands(cli):
         )
         interactive_exec(str(result))
 
-    @cli.command()
-    @click.option("--command", required=True, help="The command that failed")
-    @click.option("--exit-code", default=1, type=int, help="Exit status from the failed command")
-    @click.option("--output", default=None, help="Captured stdout/stderr from the failed command")
-    @click.option(
-        "--output-file",
-        type=click.Path(exists=True, dir_okay=False, readable=True),
-        help="Path to a file containing captured stdout/stderr",
-    )
-    @click.option("--hint", default=None, help="Additional user guidance for the corrected command")
-    @click.option("-m", "--model", default=None, help="Specify the model to use")
-    @click.option("-s", "--system", help="Custom system prompt")
-    @click.option("--key", help="API key to use")
-    def fix(command, exit_code, output, output_file, hint, model, system, key):
-        """Fix a shell command that just failed"""
-        if output_file:
-            with open(output_file) as fp:
-                output = fp.read()
-        if output is None and not sys.stdin.isatty():
-            output = sys.stdin.read()
-        output = output or ""
+    @cmd.command(name="continue")
+    @click.option("--hint", default=None, help="Additional user guidance for the next command")
+    @previous_command_options
+    @command_common_options
+    def continue_command(command, exit_code, output, output_file, hint, model, system, key):
+        """Choose the next command after a previous command"""
         model_obj = get_model(model, key)
         result = model_obj.prompt(
-            build_fix_prompt(command, output, exit_code, hint=hint),
-            system=contextual_system_prompt(system or FIX_SYSTEM_PROMPT),
+            build_continue_prompt(
+                command,
+                resolve_output(output, output_file),
+                exit_code if exit_code is not None else 0,
+                hint=hint,
+            ),
+            system=contextual_system_prompt(system or CONTINUE_SYSTEM_PROMPT),
         )
         interactive_exec(str(result))
 

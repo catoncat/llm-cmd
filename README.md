@@ -51,8 +51,9 @@ In non-interactive shells such as Codex or Claude Code shell execution, `llm cmd
 
 ```bash
 llm cmd "check last 3 commits"
+llm cmd -m gpt-5 -o reasoning_effort high "initialize git and commit all files"
 llm cmd continue --command "git sttus" --exit-code 1 --output "git: 'sttus' is not a git command"
-llm cmd continue --command "git reset --soft HEAD~2" --exit-code 0 --hint "撤回"
+llm cmd continue -m gpt-5.4 -o reasoning_effort medium --command "git reset --soft HEAD~2" --exit-code 0 --hint "撤回"
 ```
 
 To choose the next command after a previous command, use `llm cmd continue`:
@@ -64,6 +65,43 @@ llm cmd continue --command "scp file server:/tmp/" --exit-code 0 --hint "改成 
 ```
 
 This makes it possible to build a shell `fuck` function that captures the previous command context and asks `llm-cmd` for the next command to run.
+
+You can pass model options through with `-o/--option`, using the same option names supported by `llm prompt`:
+
+```bash
+llm cmd -m gpt-5 -o reasoning_effort high "initialize git and commit all files"
+llm cmd continue -m gpt-5.4 -o reasoning_effort medium --command "git sttus" --exit-code 1
+```
+
+## Configuration
+
+The recommended configuration path is to reuse LLM's built-in settings rather than introducing separate `llm-cmd` configuration:
+
+1. Set your default model with `llm models default MODEL_ID`.
+2. Set stable defaults with `llm models options set MODEL reasoning_effort VALUE`.
+3. Use `llm cmd -o ...` or `llm cmd continue -o ...` only for one-off overrides.
+
+For example:
+
+```bash
+llm models default gpt-5.4-mini
+llm models options set gpt-5.4-mini reasoning_effort low
+llm cmd -o reasoning_effort high "design a careful multi-step migration"
+```
+
+If you route a custom OpenAI-compatible model through `extra-openai-models.yaml`, set defaults using the configured `model_id`, not `model_name`. For example, if your extra model overrides `gpt` like this:
+
+```yaml
+- model_name: your-upstream-model-name
+  model_id: gpt
+  api_base: https://example.invalid/v1
+```
+
+then the matching default option is:
+
+```bash
+llm models options set gpt reasoning_effort low
+```
 
 ## Claude Code and Codex
 
@@ -112,6 +150,8 @@ A matching `fuck` function can forward the previous command, exit status, and ca
 
 ```zsh
 export LLM_CMD_LAST_OUTPUT_FILE="${TMPDIR:-/tmp}/llm-cmd-last-output.txt"
+export LLM_CMD_LAST_COMMAND_FILE="${TMPDIR:-/tmp}/llm-cmd-last-command.txt"
+export LLM_CMD_LAST_EXIT_CODE_FILE="${TMPDIR:-/tmp}/llm-cmd-last-exit-code.txt"
 
 _llm_cmd_capture_last_command() {
   _llm_cmd_previous_command="${_llm_cmd_current_command:-}"
@@ -132,10 +172,18 @@ fuck() {
   emulate -L zsh
   setopt pipefail no_aliases
 
-  local cmd exit_code output tmp_output first_word hint
-  cmd="${_llm_cmd_previous_command:-$(fc -ln -2 | head -n 1 | sed 's/^[[:space:]]*//')}"
-  exit_code="${_llm_cmd_last_exit_code:-0}"
+  local cmd exit_code output tmp_output tmp_command tmp_exit_code first_word hint
   tmp_output="$LLM_CMD_LAST_OUTPUT_FILE"
+  tmp_command="$LLM_CMD_LAST_COMMAND_FILE"
+  tmp_exit_code="$LLM_CMD_LAST_EXIT_CODE_FILE"
+  if [[ "${_llm_cmd_previous_command:-}" == fuck* ]]; then
+    cmd="$(cat "$tmp_command" 2>/dev/null)"
+    exit_code="$(cat "$tmp_exit_code" 2>/dev/null)"
+    output="$(cat "$tmp_output" 2>/dev/null)"
+  else
+    cmd="${_llm_cmd_previous_command:-$(fc -ln -2 | head -n 1 | sed 's/^[[:space:]]*//')}"
+    exit_code="${_llm_cmd_last_exit_code:-0}"
+  fi
   first_word="${cmd%%[[:space:]]*}"
   hint="$*"
 
@@ -149,21 +197,27 @@ fuck() {
     return 1
   fi
 
-  if ! whence -w -- "$first_word" >/dev/null 2>&1; then
-    output="zsh: command not found: $first_word"
-  elif [[ "$exit_code" -eq 0 ]]; then
+  if [[ "${_llm_cmd_previous_command:-}" != fuck* ]]; then
+    if ! whence -w -- "$first_word" >/dev/null 2>&1; then
+      output="zsh: command not found: $first_word"
+    elif [[ "$exit_code" -eq 0 ]]; then
+      output="Command succeeded with no captured output."
+    else
+      output=$(eval "$cmd" 2>&1 >/dev/null)
+    fi
+  elif [[ -z "$output" ]]; then
     output="Command succeeded with no captured output."
-  else
-    output=$(eval "$cmd" 2>&1 >/dev/null)
   fi
 
   {
     print -r -- "$output"
   } >| "$tmp_output"
 
-  llm cmd continue --command "$cmd" --exit-code "$exit_code" --output-file "$tmp_output" --hint "$hint"
+  llm cmd continue --command "$cmd" --exit-code "${exit_code:-0}" --output-file "$tmp_output" --hint "$hint"
 }
 ```
+
+After updating the shell function, reload your shell configuration with `source ~/.zshenv` or open a new terminal session before testing `fuck` again.
 
 ## The system prompt
 

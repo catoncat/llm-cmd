@@ -100,6 +100,14 @@ def build_continue_prompt(command, output, exit_code, hint=None):
 
 
 def command_common_options(function):
+    function = click.option(
+        "-o",
+        "--option",
+        "model_options",
+        type=(str, str),
+        multiple=True,
+        help="Model option to pass through, for example -o reasoning_effort high",
+    )(function)
     function = click.option("-m", "--model", default=None, help="Specify the model to use")(function)
     function = click.option("-s", "--system", help="Custom system prompt")(function)
     function = click.option("--key", help="API key to use")(function)
@@ -175,7 +183,22 @@ def extract_command(text):
     )
 
 
-def run_continue(command, exit_code, output, output_file, hint, model, system, key):
+def prompt_options(model_options):
+    options = {}
+    for key, value in model_options:
+        options[key] = value
+    return options
+
+
+def write_state_file(env_var, content):
+    path = os.environ.get(env_var)
+    if not path:
+        return
+    with open(path, "w", encoding="utf-8") as fp:
+        fp.write(content)
+
+
+def run_continue(command, exit_code, output, output_file, hint, model, system, key, model_options):
     model_obj = get_model(model, key)
     result = model_obj.prompt(
         build_continue_prompt(
@@ -185,17 +208,20 @@ def run_continue(command, exit_code, output, output_file, hint, model, system, k
             hint=hint,
         ),
         system=contextual_system_prompt(system or CONTINUE_SYSTEM_PROMPT),
+        **prompt_options(model_options),
     )
-    interactive_exec(extract_command(str(result)))
+    execution_exit_code = interactive_exec(extract_command(str(result)))
+    if execution_exit_code:
+        raise click.exceptions.Exit(execution_exit_code)
 
 
 @click.command(name="continue")
 @click.option("--hint", default=None, help="Additional user guidance for the next command")
 @previous_command_options
 @command_common_options
-def continue_cli(command, exit_code, output, output_file, hint, model, system, key):
+def continue_cli(command, exit_code, output, output_file, hint, model_options, model, system, key):
     """Choose the next command after a previous command"""
-    run_continue(command, exit_code, output, output_file, hint, model, system, key)
+    run_continue(command, exit_code, output, output_file, hint, model, system, key, model_options)
 
 
 def should_dispatch_continue(args):
@@ -204,8 +230,10 @@ def should_dispatch_continue(args):
     )
 
 
-def invoke_continue(args, model, system, key):
+def invoke_continue(args, model, system, key, model_options):
     default_map = {}
+    if model_options:
+        default_map["model_options"] = list(model_options)
     if model is not None:
         default_map["model"] = model
     if system is not None:
@@ -231,21 +259,24 @@ def register_commands(cli):
     @cli.command(context_settings=CMD_CONTEXT_SETTINGS)
     @click.argument("args", nargs=-1, type=click.UNPROCESSED)
     @command_common_options
-    def cmd(args, model, system, key):
+    def cmd(args, model_options, model, system, key):
         """Generate and execute commands in your shell.
 
         Use "llm cmd continue --help" for previous-command mode.
         """
         if should_dispatch_continue(args):
-            invoke_continue(args[1:], model, system, key)
+            invoke_continue(args[1:], model, system, key, model_options)
             return
         prompt = " ".join(args)
         model_obj = get_model(model, key)
         result = model_obj.prompt(
             prompt,
             system=contextual_system_prompt(system or SYSTEM_PROMPT),
+            **prompt_options(model_options),
         )
-        interactive_exec(extract_command(str(result)))
+        execution_exit_code = interactive_exec(extract_command(str(result)))
+        if execution_exit_code:
+            raise click.exceptions.Exit(execution_exit_code)
 
 
 def interactive_exec(command):
@@ -259,15 +290,29 @@ def interactive_exec(command):
                 edited_command = session.prompt("> ", default=command, multiline=True)
             else:
                 edited_command = session.prompt("> ", default=command)
-    try:
-        check_output_kwargs = {
-            "shell": True,
-            "stderr": subprocess.STDOUT,
-        }
-        shell = execution_shell()
-        if shell:
-            check_output_kwargs["executable"] = shell
-        output = subprocess.check_output(edited_command, **check_output_kwargs)
-        print(output.decode())
-    except subprocess.CalledProcessError as e:
-        print(f"Command failed with error (exit status {e.returncode}): {e.output.decode()}")
+    run_kwargs = {
+        "shell": True,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+    }
+    shell = execution_shell()
+    if shell:
+        run_kwargs["executable"] = shell
+    completed = subprocess.run(edited_command, **run_kwargs)
+    combined_output = completed.stdout or ""
+
+    write_state_file("LLM_CMD_LAST_COMMAND_FILE", edited_command)
+    write_state_file("LLM_CMD_LAST_EXIT_CODE_FILE", str(completed.returncode))
+    write_state_file("LLM_CMD_LAST_OUTPUT_FILE", combined_output)
+
+    if completed.returncode == 0:
+        if combined_output:
+            print(combined_output, end="" if combined_output.endswith("\n") else "\n")
+    else:
+        print(
+            f"Command failed with error (exit status {completed.returncode}): "
+            f"{combined_output}",
+            end="" if combined_output.endswith("\n") else "\n",
+        )
+    return completed.returncode

@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "llm-cmd"
 version = "0.2a0"
@@ -25,3 +29,6 @@ cmd = "llm_cmd"
 
 [project.optional-dependencies]
 test = ["pytest"]
+
+[tool.setuptools]
+py-modules = ["llm_cmd"]

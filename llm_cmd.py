@@ -4,27 +4,40 @@ import os
 import platform
 import subprocess
 import sys
+from llm.utils import extract_fenced_code_block
 from prompt_toolkit import PromptSession
 from prompt_toolkit.lexers import PygmentsLexer
 from prompt_toolkit.patch_stdout import patch_stdout
 from pygments.lexers.shell import BashLexer
 
+CMD_CONTEXT_SETTINGS = {
+    "ignore_unknown_options": True,
+    "allow_extra_args": True,
+    "allow_interspersed_args": False,
+}
+
 SYSTEM_PROMPT = """
-Return only the command to be executed as a raw string, no string delimiters
-wrapping it, no yapping, no markdown, no fenced code blocks, what you return
-will be passed to subprocess.check_output() directly.
+Return exactly one Markdown fenced code block containing only the shell command
+to be executed.
+Do not include prose, explanations, or extra text before or after the code
+block.
 Match the current operating system and shell conventions. Prefer commands that
 work on the user's platform and avoid commands from other operating systems.
 For example, on macOS prefer 'open' over 'xdg-open'.
 For example, if the user asks: undo last git commit
-You return only: git reset --soft HEAD~1
+You return exactly:
+```bash
+git reset --soft HEAD~1
+```
 """.strip()
 
 CONTINUE_SYSTEM_PROMPT = """
 You help the user choose the next shell command after a previous command has
 already been attempted.
-Return only the next command to be executed as a raw string, with no string
-delimiters, no explanation, no markdown, and no fenced code blocks.
+Return exactly one Markdown fenced code block containing only the next command
+to be executed.
+Do not include prose, explanations, or extra text before or after the code
+block.
 Use the previous command, exit status, operating system, shell, captured
 command output, and any additional user instruction to infer the most useful
 next command.
@@ -64,6 +77,12 @@ def contextual_system_prompt(system_prompt):
         f"Current operating system: {current_system}.\n"
         f"Current shell: {current_shell}."
     )
+
+
+def execution_shell():
+    if os.name == "nt":
+        return os.environ.get("COMSPEC")
+    return os.environ.get("SHELL")
 
 
 def build_continue_prompt(command, output, exit_code, hint=None):
@@ -143,15 +162,82 @@ def get_git_context():
     )
 
 
+def extract_command(text):
+    text = text.strip()
+    extracted = extract_fenced_code_block(text)
+    if extracted is not None:
+        return extracted.strip()
+    if "\n" not in text and "```" not in text:
+        return text
+    raise click.ClickException(
+        "Model did not return a single fenced code block or raw command. "
+        "Retry with a stronger instruction-following model or override --system."
+    )
+
+
+def run_continue(command, exit_code, output, output_file, hint, model, system, key):
+    model_obj = get_model(model, key)
+    result = model_obj.prompt(
+        build_continue_prompt(
+            command,
+            resolve_output(output, output_file),
+            exit_code if exit_code is not None else 0,
+            hint=hint,
+        ),
+        system=contextual_system_prompt(system or CONTINUE_SYSTEM_PROMPT),
+    )
+    interactive_exec(extract_command(str(result)))
+
+
+@click.command(name="continue")
+@click.option("--hint", default=None, help="Additional user guidance for the next command")
+@previous_command_options
+@command_common_options
+def continue_cli(command, exit_code, output, output_file, hint, model, system, key):
+    """Choose the next command after a previous command"""
+    run_continue(command, exit_code, output, output_file, hint, model, system, key)
+
+
+def should_dispatch_continue(args):
+    return bool(args) and args[0] == "continue" and (
+        len(args) == 1 or args[1].startswith("-")
+    )
+
+
+def invoke_continue(args, model, system, key):
+    default_map = {}
+    if model is not None:
+        default_map["model"] = model
+    if system is not None:
+        default_map["system"] = system
+    if key is not None:
+        default_map["key"] = key
+
+    parent_ctx = click.get_current_context(silent=True)
+    info_name = "continue"
+    if parent_ctx is not None:
+        info_name = f"{parent_ctx.command_path} continue"
+    ctx = continue_cli.make_context(
+        info_name,
+        list(args),
+        default_map=default_map or None,
+    )
+    with ctx:
+        return continue_cli.invoke(ctx)
+
+
 @llm.hookimpl
 def register_commands(cli):
-    @cli.group(invoke_without_command=True)
-    @click.argument("args", nargs=-1)
+    @cli.command(context_settings=CMD_CONTEXT_SETTINGS)
+    @click.argument("args", nargs=-1, type=click.UNPROCESSED)
     @command_common_options
-    @click.pass_context
-    def cmd(ctx, args, model, system, key):
-        """Generate and execute commands in your shell"""
-        if ctx.invoked_subcommand is not None:
+    def cmd(args, model, system, key):
+        """Generate and execute commands in your shell.
+
+        Use "llm cmd continue --help" for previous-command mode.
+        """
+        if should_dispatch_continue(args):
+            invoke_continue(args[1:], model, system, key)
             return
         prompt = " ".join(args)
         model_obj = get_model(model, key)
@@ -159,25 +245,7 @@ def register_commands(cli):
             prompt,
             system=contextual_system_prompt(system or SYSTEM_PROMPT),
         )
-        interactive_exec(str(result))
-
-    @cmd.command(name="continue")
-    @click.option("--hint", default=None, help="Additional user guidance for the next command")
-    @previous_command_options
-    @command_common_options
-    def continue_command(command, exit_code, output, output_file, hint, model, system, key):
-        """Choose the next command after a previous command"""
-        model_obj = get_model(model, key)
-        result = model_obj.prompt(
-            build_continue_prompt(
-                command,
-                resolve_output(output, output_file),
-                exit_code if exit_code is not None else 0,
-                hint=hint,
-            ),
-            system=contextual_system_prompt(system or CONTINUE_SYSTEM_PROMPT),
-        )
-        interactive_exec(str(result))
+        interactive_exec(extract_command(str(result)))
 
 
 def interactive_exec(command):
@@ -192,9 +260,14 @@ def interactive_exec(command):
             else:
                 edited_command = session.prompt("> ", default=command)
     try:
-        output = subprocess.check_output(
-            edited_command, shell=True, stderr=subprocess.STDOUT
-        )
+        check_output_kwargs = {
+            "shell": True,
+            "stderr": subprocess.STDOUT,
+        }
+        shell = execution_shell()
+        if shell:
+            check_output_kwargs["executable"] = shell
+        output = subprocess.check_output(edited_command, **check_output_kwargs)
         print(output.decode())
     except subprocess.CalledProcessError as e:
         print(f"Command failed with error (exit status {e.returncode}): {e.output.decode()}")

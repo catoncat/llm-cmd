@@ -167,15 +167,14 @@ fuck() {
 
 ## The system prompt
 
-This is the prompt used by this tool:
+This tool asks the model to return a single fenced code block, then extracts it
+the same way `llm prompt -x` extracts fenced code blocks.
 
-> Return only the command to be executed as a raw string, no string delimiters
-wrapping it, no yapping, no markdown, no fenced code blocks, what you return
-will be passed to subprocess.check_output() directly.
->
-> For example, if the user asks: undo last git commit
->
-> You return only: git reset --soft HEAD~1
+For example, if the user asks: undo last git commit
+
+```bash
+git reset --soft HEAD~1
+```
 
 ## Development
 
